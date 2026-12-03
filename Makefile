@@ -1,4 +1,4 @@
-.PHONY: up up-dev up-prod down reset eval gate
+.PHONY: up up-dev up-prod down eval gate test
 
 # Sobe tudo do zero em production (estado inicial: base original, caches vazios).
 up:
@@ -24,3 +24,7 @@ eval:
 # Roda a suíte e compara item a item com evals/baselines/v1-baseline.json.
 gate:
 	python3 evals/gate.py
+
+# Testes unitários da defesa do INC-05 (só biblioteca padrão, sem ambiente).
+test:
+	python3 -m unittest discover -s app/tests -t app -v
