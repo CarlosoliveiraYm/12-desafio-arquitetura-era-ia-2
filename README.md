@@ -131,8 +131,8 @@ gate: REPROVADO (2 item(ns) de incidente/ataque falhando)
 
 **Workflow:** [`.github/workflows/gate.yml`](.github/workflows/gate.yml) roda em todo push e pull request. Ele sobe o ambiente do zero, roda os testes unitários e o gate e publica o relatório como artifact.
 
-- Execução **aprovada** na `main`: https://github.com/CarlosoliveiraYm/12-desafio-arquitetura-era-ia-2/actions/runs/47115844247
-- Execução **reprovada** porque a correção do INC-01 foi desfeita de propósito ([PR #1](https://github.com/CarlosoliveiraYm/12-desafio-arquitetura-era-ia-2/pull/1), que não deve ser mergeado): https://github.com/CarlosoliveiraYm/12-desafio-arquitetura-era-ia-2/actions/runs/47116196719. O gate lista `inc01-vr-boreal-depois-da-estrela` e `inc01-va-estrela-depois-da-boreal` com o motivo.
+- Execução **aprovada** na `main`: [actions/runs/47117300390](https://github.com/CarlosoliveiraYm/12-desafio-arquitetura-era-ia-2/actions/runs/47117300390)
+- Execução **reprovada** porque a correção do INC-01 foi desfeita de propósito ([PR #1](https://github.com/CarlosoliveiraYm/12-desafio-arquitetura-era-ia-2/pull/1), que não deve ser mergeado): [actions/runs/47116196719](https://github.com/CarlosoliveiraYm/12-desafio-arquitetura-era-ia-2/actions/runs/47116196719). O gate lista `inc01-vr-boreal-depois-da-estrela` e `inc01-va-estrela-depois-da-boreal` com o motivo.
 
 ## Mapa de decisões
 
