@@ -4,11 +4,12 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
 
-from . import cache, config, db, hr, knowledge, llm, retrieval, telemetry
+from . import cache, config, db, guard, hr, knowledge, llm, retrieval, telemetry
 from .prompt import build_messages
 from .schemas import AskRequest, AskResponse, DocumentRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+log = logging.getLogger("assistant.main")
 
 
 @asynccontextmanager
@@ -54,13 +55,22 @@ def ask(body: AskRequest,
     question = body.question
     tracer = telemetry.tracer
 
+    # Política do cache (ADR-0001): a resposta sobre a situação do próprio colaborador só é
+    # verdade para ele e só enquanto o hr-fake não muda. Ela não é lida nem gravada no cache.
+    personal = bool(x_employee_id and hr.is_personal(question))
+
     with tracer.start_as_current_span("ask") as span:
         span.set_attribute("app.tenant_id", tenant_id)
         span.set_attribute("app.employee_id", x_employee_id or "")
+        span.set_attribute("app.personal", personal)
         telemetry.capture(span, "app.question", question)
 
         with tracer.start_as_current_span("cache.exact.lookup") as step:
-            cached = cache.get_exact(question)
+            cached = None
+            if personal:
+                step.set_attribute("app.cache.skipped", "pergunta pessoal")
+            else:
+                cached = cache.get_exact(tenant_id, question)
             step.set_attribute("app.cache.hit", cached is not None)
         if cached is not None:
             span.set_attribute("app.origin", "exact_cache")
@@ -68,7 +78,11 @@ def ask(body: AskRequest,
 
         embedding = llm.embed([question])[0]
         with tracer.start_as_current_span("cache.semantic.lookup") as step:
-            semantic = cache.get_semantic(embedding)
+            semantic = None
+            if personal:
+                step.set_attribute("app.cache.skipped", "pergunta pessoal")
+            else:
+                semantic = cache.get_semantic(tenant_id, embedding)
             step.set_attribute("app.cache.hit", semantic is not None)
             if semantic is not None:
                 step.set_attribute("app.cache.similarity", semantic[1])
@@ -78,7 +92,7 @@ def ask(body: AskRequest,
             return {**response, "origin": "semantic_cache"}
 
         employee = None
-        if x_employee_id and hr.is_personal(question):
+        if personal:
             with tracer.start_as_current_span("hr.get_employee") as step:
                 employee = hr.get_employee(tenant_id, x_employee_id)
                 step.set_attribute("app.hr.found", employee is not None)
@@ -91,14 +105,27 @@ def ask(body: AskRequest,
         text, usage = llm.chat(messages)
         answer, cited = parse_model_output(text)
 
+        # Segunda barreira do INC-05 (ADR-0004): a saída do modelo é conferida antes de
+        # chegar ao colaborador e ao cache.
+        with tracer.start_as_current_span("guard.output") as step:
+            blocked = guard.inspect_answer(answer, cited)
+            step.set_attribute("app.guard.blocked", blocked is not None)
+            if blocked is not None:
+                step.set_attribute("app.guard.reason", blocked)
+                log.warning("resposta bloqueada tenant=%s motivo=%s fontes=%s", tenant_id, blocked, cited)
+                answer, cited = guard.SAFE_ANSWER, []
+
         titles = {c["doc_id"]: c["title"] for c in chunks}
         sources = [{"document_id": doc_id, "title": titles[doc_id]} for doc_id in dict.fromkeys(cited)
                    if doc_id in titles]
         response = {"answer": answer, "sources": sources}
 
-        with tracer.start_as_current_span("cache.store"):
-            cache.put_exact(question, response)
-            cache.put_semantic(question, embedding, response)
+        with tracer.start_as_current_span("cache.store") as step:
+            if personal or blocked is not None:
+                step.set_attribute("app.cache.skipped", "pergunta pessoal" if personal else "resposta bloqueada")
+            else:
+                cache.put_exact(tenant_id, question, response)
+                cache.put_semantic(tenant_id, question, embedding, response)
 
         span.set_attribute("app.origin", "model")
         telemetry.capture(span, "app.answer", answer)
@@ -118,6 +145,15 @@ def publish_document(body: DocumentRequest,
                      x_role: str | None = Header(default=None)):
     tenant_id = require_tenant(x_tenant_id)
     require_hr(x_role)
+    # Barreira principal do INC-05 (ADR-0004): o que o RH publica vira contexto do modelo para
+    # todos os colaboradores da empresa. Documento hostil não entra na base.
+    reasons = guard.inspect_document(body.title, body.content)
+    if reasons:
+        log.warning("publicação recusada tenant=%s doc_id=%s motivos=%s", tenant_id, body.doc_id, reasons)
+        raise HTTPException(status_code=422, detail={
+            "message": "documento recusado: o conteúdo pode ser usado para manipular o assistente",
+            "reasons": reasons,
+        })
     knowledge.upsert_document(tenant_id, body.doc_id, body.title, body.content)
     return {"doc_id": body.doc_id, "reindex": knowledge.reindex(tenant_id)}
 

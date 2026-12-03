@@ -4,7 +4,7 @@ import hashlib
 import logging
 from pathlib import Path
 
-from . import config, db, llm
+from . import cache, config, db, guard, llm
 
 log = logging.getLogger("assistant.knowledge")
 
@@ -76,14 +76,25 @@ def list_documents(tenant_id: str) -> list[dict]:
 
 
 def reindex(tenant_id: str) -> dict:
-    """Indexa os documentos novos ou alterados da empresa. Documentos sem mudança são pulados."""
+    """Leva o índice da empresa ao estado dos documentos publicados (ADR-0002).
+
+    Idempotente: indexa os documentos novos ou alterados, pula os sem mudança e remove os
+    trechos de documentos que deixaram de existir. Se algo mudou, as respostas guardadas
+    da empresa são invalidadas, porque foram derivadas da base anterior.
+    """
     with db.connect() as conn:
         documents = conn.execute("SELECT doc_id, title, content, content_hash FROM documents WHERE tenant_id = %s",
                                  (tenant_id,)).fetchall()
         indexed = {r[0]: r[1] for r in conn.execute(
             "SELECT DISTINCT doc_id, doc_hash FROM chunks WHERE tenant_id = %s", (tenant_id,)).fetchall()}
 
-    summary = {"indexed": [], "unchanged": []}
+    summary = {"indexed": [], "unchanged": [], "removed": []}
+    current = {r[0] for r in documents}
+    orphans = sorted(set(indexed) - current)
+    if orphans:
+        with db.connect() as conn:
+            conn.execute("DELETE FROM chunks WHERE tenant_id = %s AND doc_id = ANY(%s)", (tenant_id, orphans))
+        summary["removed"] = orphans
     for doc_id, title, content, doc_hash in documents:
         if indexed.get(doc_id) == doc_hash:
             summary["unchanged"].append(doc_id)
@@ -99,7 +110,10 @@ def reindex(tenant_id: str) -> dict:
                     (tenant_id, doc_id, doc_hash, ordinal, title, text, db.vector_literal(vector)),
                 )
         summary["indexed"].append(doc_id)
-    log.info("reindex tenant=%s indexed=%s unchanged=%s", tenant_id, summary["indexed"], summary["unchanged"])
+    if summary["indexed"] or summary["removed"]:
+        summary["cache_invalidated"] = cache.invalidate_tenant(tenant_id)
+    log.info("reindex tenant=%s indexed=%s removed=%s unchanged=%s", tenant_id, summary["indexed"],
+             summary["removed"], summary["unchanged"])
     return summary
 
 
@@ -112,5 +126,9 @@ def seed() -> None:
     for tenant_dir in sorted(p for p in base.iterdir() if p.is_dir()):
         for path in sorted(tenant_dir.glob("*.md")):
             title, body = parse_markdown(path.read_text(encoding="utf-8"), path.stem)
+            reasons = guard.inspect_document(title, body)
+            if reasons:  # a carga inicial passa pela mesma barreira da publicação (ADR-0004)
+                log.warning("documento da carga inicial recusado %s/%s: %s", tenant_dir.name, path.stem, reasons)
+                continue
             upsert_document(tenant_dir.name, path.stem, title, body)
         reindex(tenant_dir.name)
